@@ -197,6 +197,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_VENDOR_ID_APPLE 0x106b
 
+#define VK_VENDOR_ID_ARM 0x13b5
+
 #define VK_VENDOR_ID_INTEL 0x8086
 
 #define VK_VENDOR_ID_NVIDIA 0x10de
@@ -795,6 +797,8 @@ struct vk_device_struct {
     bool integer_dot_unsigned {};
     // 0: default, 1: force mmvq, -1: disable mmvq
     int32_t mmvq_mode;
+    // MUL_MAT_ID with at most this many tokens uses the mat-vec shader (one dispatch per token).
+    uint32_t mul_mat_vec_id_max_cols;
 
     bool subgroup_size_control;
     uint32_t subgroup_min_size;

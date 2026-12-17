@@ -8,6 +8,94 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+// Single column: load the B values once and reuse them for every row. The min term only
+// depends on B through per-sub-block sums, so it costs 4 FMAs per row instead of 16.
+void calc_superblock_1col(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y1_idx = i * QUANT_K + y_offset;
+    const uint y2_idx = y1_idx + 128;
+
+    const vec4 by10  = vec4(data_b_v4[(b_offset + y1_idx) / 4    ]);
+    const vec4 by132 = vec4(data_b_v4[(b_offset + y1_idx) / 4 + 8]);
+    const vec4 by20  = vec4(data_b_v4[(b_offset + y2_idx) / 4    ]);
+    const vec4 by232 = vec4(data_b_v4[(b_offset + y2_idx) / 4 + 8]);
+    const vec4 bsum = vec4(dot(by10, vec4(1)), dot(by132, vec4(1)), dot(by20, vec4(1)), dot(by232, vec4(1)));
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
+        const vec2 dm = vec2(data_a[ib0 + i].dm);
+
+        const uint32_t scale0_u32 = data_a_packed16[ib0 + i].scales[v_im    ];
+        const uint32_t scale4_u32 = data_a_packed16[ib0 + i].scales[v_im + 2];
+        const uint32_t scale8_u32 = data_a_packed16[ib0 + i].scales[v_im + 4];
+
+        const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+        const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+        const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
+        const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+
+        const uint32_t qs0_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4];
+        const uint32_t qs64_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4 + 16];
+
+        const vec4 qs0_lo4  = vec4(unpack8(qs0_u32 & 0x0F0F0F0F));
+        const vec4 qs0_hi4  = vec4(unpack8((qs0_u32 >> 4) & 0x0F0F0F0F));
+        const vec4 qs64_lo4 = vec4(unpack8(qs64_u32 & 0x0F0F0F0F));
+        const vec4 qs64_hi4 = vec4(unpack8((qs64_u32 >> 4) & 0x0F0F0F0F));
+
+        const vec4 sums = vec4(dot(by10, qs0_lo4), dot(by132, qs0_hi4), dot(by20, qs64_lo4), dot(by232, qs64_hi4));
+        const float smin = dot(bsum, vec4(scale_0_4_l_f.zw, scale8_f.zw));
+        temp[0][n] = fma(dm.x, dot(sums, vec4(scale_0_4_l_f.xy, scale8_f.xy)), fma(-dm.y, smin, temp[0][n]));
+    }
+}
+
+// Up to 4 columns: the min term only depends on B through per-sub-block sums, computed once per
+// column and shared by all rows. More columns would spill registers, so they use calc_superblock.
+void calc_superblock_fewcols(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y1_idx = i * QUANT_K + y_offset;
+    const uint y2_idx = y1_idx + 128;
+
+    vec4 bsum[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint bo = j*p.stride_b + b_offset;
+        bsum[j] = vec4(dot(vec4(data_b_v4[(bo + y1_idx) / 4    ]), vec4(1)),
+                       dot(vec4(data_b_v4[(bo + y1_idx) / 4 + 8]), vec4(1)),
+                       dot(vec4(data_b_v4[(bo + y2_idx) / 4    ]), vec4(1)),
+                       dot(vec4(data_b_v4[(bo + y2_idx) / 4 + 8]), vec4(1)));
+    }
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib0 = a_offset + (first_row+n)*num_blocks_per_row;
+        const vec2 dm = vec2(data_a[ib0 + i].dm);
+
+        const uint32_t scale0_u32 = data_a_packed16[ib0 + i].scales[v_im    ];
+        const uint32_t scale4_u32 = data_a_packed16[ib0 + i].scales[v_im + 2];
+        const uint32_t scale8_u32 = data_a_packed16[ib0 + i].scales[v_im + 4];
+
+        const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+        const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+        const vec4 scale_0_4_l_f = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F));
+        const vec4 scale8_f = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h));
+        const vec4 sc = vec4(scale_0_4_l_f.xy, scale8_f.xy);
+        const vec4 mn = vec4(scale_0_4_l_f.zw, scale8_f.zw);
+
+        const uint32_t qs0_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4];
+        const uint32_t qs64_u32 = data_a_packed32[ib0 + i].qs[q_offset / 4 + 16];
+
+        const vec4 qs0_lo4  = vec4(unpack8(qs0_u32 & 0x0F0F0F0F));
+        const vec4 qs0_hi4  = vec4(unpack8((qs0_u32 >> 4) & 0x0F0F0F0F));
+        const vec4 qs64_lo4 = vec4(unpack8(qs64_u32 & 0x0F0F0F0F));
+        const vec4 qs64_hi4 = vec4(unpack8((qs64_u32 >> 4) & 0x0F0F0F0F));
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint bo = j*p.stride_b + b_offset;
+            const vec4 sums = vec4(dot(vec4(data_b_v4[(bo + y1_idx) / 4    ]), qs0_lo4),
+                                   dot(vec4(data_b_v4[(bo + y1_idx) / 4 + 8]), qs0_hi4),
+                                   dot(vec4(data_b_v4[(bo + y2_idx) / 4    ]), qs64_lo4),
+                                   dot(vec4(data_b_v4[(bo + y2_idx) / 4 + 8]), qs64_hi4));
+            temp[j][n] = fma(dm.x, dot(sums, sc), fma(-dm.y, dot(bsum[j], mn), temp[j][n]));
+        }
+    }
+}
+
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
@@ -65,10 +153,10 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const FLOAT_TYPE q4_15 = qs64_hi4.w;
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            vec4 by10 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4    ]);
-            vec4 by132 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8]);
-            vec4 by20 =  vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4    ]);
-            vec4 by232 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y2_idx) / 4 + 8]);
+            vec4 by10 =  vec4(data_b_v4[(j*p.stride_b + b_offset + y1_idx) / 4    ]);
+            vec4 by132 = vec4(data_b_v4[(j*p.stride_b + b_offset + y1_idx) / 4 + 8]);
+            vec4 by20 =  vec4(data_b_v4[(j*p.stride_b + b_offset + y2_idx) / 4    ]);
+            vec4 by232 = vec4(data_b_v4[(j*p.stride_b + b_offset + y2_idx) / 4 + 8]);
 
             const FLOAT_TYPE sx = fma(FLOAT_TYPE(by10.x),      q4_0,  fma(FLOAT_TYPE(by10.y),  q4_1,  fma(FLOAT_TYPE(by10.z),  q4_2,  FLOAT_TYPE(by10.w) *  q4_3)));
             const FLOAT_TYPE sy = fma(FLOAT_TYPE(by132.x),     q4_4,  fma(FLOAT_TYPE(by132.y), q4_5,  fma(FLOAT_TYPE(by132.z), q4_6,  FLOAT_TYPE(by132.w) * q4_7)));
@@ -114,7 +202,15 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
 
     [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
-        calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+    {
+        if (NUM_COLS == 1) {
+            calc_superblock_1col(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        } else if (NUM_COLS <= 4) {
+            calc_superblock_fewcols(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        } else {
+            calc_superblock(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+        }
+    }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }

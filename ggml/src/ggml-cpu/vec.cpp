@@ -456,6 +456,88 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     *s = sumf;
 }
 
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+inline static svfloat32_t ggml_v_tanh(svbool_t pg, svfloat32_t x) {
+    const svfloat32_t ax = svabs_f32_x(pg, x);
+
+    // |x| < 0.625: x + x^3*P(x^2)
+    const svfloat32_t z = svmul_f32_x(pg, x, x);
+    svfloat32_t       p = svdup_n_f32(-5.70498872745e-3f);
+    p = svmad_n_f32_x(pg, p, z,  2.06390887954e-2f);
+    p = svmad_n_f32_x(pg, p, z, -5.37397155531e-2f);
+    p = svmad_n_f32_x(pg, p, z,  1.33314422036e-1f);
+    p = svmad_n_f32_x(pg, p, z, -3.33332819422e-1f);
+    const svfloat32_t small = svmla_f32_x(pg, x, svmul_f32_x(pg, p, z), x);
+
+    // otherwise: 1 - 2/(exp(2|x|) + 1), with the sign of x
+    const svfloat32_t e     = ggml_v_expf(pg, svadd_f32_x(pg, ax, ax));
+    const svfloat32_t large = svsubr_n_f32_x(pg, svdivr_n_f32_x(pg, svadd_n_f32_x(pg, e, 1.0f), 2.0f), 1.0f);
+    const svuint32_t  sign  = svand_n_u32_x(pg, svreinterpret_u32_f32(x), 0x80000000);
+    const svfloat32_t large_s = svreinterpret_f32_u32(svorr_u32_x(pg, svreinterpret_u32_f32(svabs_f32_x(pg, large)), sign));
+
+    return svsel_f32(svcmplt_n_f32(pg, ax, 0.625f), small, large_s);
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+inline static float32x4_t ggml_v_tanh(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t ax  = vabsq_f32(x);
+
+    // |x| < 0.625: x + x^3*P(x^2)
+    const float32x4_t z = vmulq_f32(x, x);
+    float32x4_t       p = vdupq_n_f32(-5.70498872745e-3f);
+    p = vfmaq_f32(vdupq_n_f32( 2.06390887954e-2f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(-5.37397155531e-2f), p, z);
+    p = vfmaq_f32(vdupq_n_f32( 1.33314422036e-1f), p, z);
+    p = vfmaq_f32(vdupq_n_f32(-3.33332819422e-1f), p, z);
+    const float32x4_t small = vfmaq_f32(x, vmulq_f32(p, z), x);
+
+    // otherwise: 1 - 2/(exp(2|x|) + 1), with the sign of x
+    const float32x4_t e     = ggml_v_expf(vaddq_f32(ax, ax));
+    const float32x4_t large = vsubq_f32(one, vdivq_f32(vdupq_n_f32(2.0f), vaddq_f32(e, one)));
+
+    // NaN compares false and goes through the second branch, which propagates it
+    const float32x4_t large_s = vbslq_f32(vdupq_n_u32(0x80000000), x, large);
+    return vbslq_f32(vcltq_f32(ax, vdupq_n_f32(0.625f)), small, large_s);
+}
+#endif
+
+void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    const int vlen = svcntw();
+    for (; i < n; i += vlen) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_tanh(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    for (; i + 3 < n; i += 4) {
+        vst1q_f32(y + i, ggml_v_tanh(vld1q_f32(x + i)));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = tanhf(x[i]);
+    }
+}
+
+void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    const int vlen = svcntw();
+    for (; i < n; i += vlen) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, svdivr_n_f32_x(pg, svadd_n_f32_x(pg, ggml_v_expf(pg, svneg_f32_x(pg, svld1_f32(pg, x + i))), 1.0f), 1.0f));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (; i + 3 < n; i += 4) {
+        vst1q_f32(y + i, vdivq_f32(one, vaddq_f32(one, ggml_v_expf(vnegq_f32(vld1q_f32(x + i))))));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+}
+
 void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)

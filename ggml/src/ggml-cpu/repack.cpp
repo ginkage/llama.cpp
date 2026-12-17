@@ -4774,6 +4774,19 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
+    // MUL_MAT: per-thread scratch for 2 or 3 remaining rows of src1, padded and interleaved, followed by the result of gemm
+    static constexpr int64_t mul_mat_scratch_cols = 256;
+    static_assert(mul_mat_scratch_cols % NB_COLS == 0, "must be a multiple of NB_COLS");
+
+    static size_t mul_mat_scratch_size(const ggml_tensor * src1) {
+        return GGML_PAD(4 * ggml_row_size(PARAM_TYPE, src1->ne[0]), CACHE_LINE_SIZE) +
+               GGML_PAD(4 * mul_mat_scratch_cols * sizeof(float), CACHE_LINE_SIZE);
+    }
+    static char * mul_mat_scratch(const ggml_compute_params * params, const ggml_tensor * src1) {
+        char * base = (char *) params->wdata + ggml_row_size(PARAM_TYPE, ggml_nelements(src1));
+        return (char *) GGML_PAD((uintptr_t) base, CACHE_LINE_SIZE) + params->ith * mul_mat_scratch_size(src1);
+    }
+
     // MUL_MAT_ID: number of src0 rows per chunk. The chunks should fit in L2, as each one is used for
     // all the rows of src1 that are mapped to the expert.
     static int64_t mmid_chunk_rows(const ggml_tensor * src0) {
@@ -4800,6 +4813,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             case GGML_OP_MUL_MAT:
                 {
                     size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
+                    if (op->src[1]->ne[1] % 4 > 1) {
+                        size += CACHE_LINE_SIZE + n_threads*mul_mat_scratch_size(op->src[1]);
+                    }
                     return true;
                 }
             case GGML_OP_MUL_MAT_ID:
@@ -4882,7 +4898,29 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                                                              src0_ptr + src0_start * nb01, src1_ptr,
                                                              nrows - (nrows % 4), ncols);
         }
-        for (int iter = nrows - (nrows % 4); iter < nrows; iter++) {
+        int iter = nrows - (nrows % 4);
+        if (nrows - iter > 1) {
+            // 2 or 3 remaining rows: use gemm with the last row repeated
+            const void * rows[4];
+            for (int i = 0; i < 4; i++) {
+                rows[i] = src1_ptr + src1_col_stride * std::min<int64_t>(iter + i, nrows - 1);
+            }
+            char *  scratch     = mul_mat_scratch(params, src1);
+            float * scratch_dst = (float *) (scratch + GGML_PAD(4 * src1_col_stride, CACHE_LINE_SIZE));
+            interleave_rows_4<INTER_SIZE, PARAM_TYPE>(rows, scratch, ne00);
+
+            for (int64_t ir0 = 0; ir0 < ncols; ir0 += mul_mat_scratch_cols) {
+                const int64_t nc = std::min<int64_t>(ncols - ir0, mul_mat_scratch_cols);
+
+                gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, scratch_dst, nc, src0_ptr + (src0_start + ir0) * nb01, scratch, 4, nc);
+
+                for (int i = iter; i < nrows; i++) {
+                    memcpy((float *) (dst_ptr + i * nb1) + src0_start + ir0, scratch_dst + (i - iter) * nc, nc * sizeof(float));
+                }
+            }
+            iter = nrows;
+        }
+        for (; iter < nrows; iter++) {
             gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr + (iter * nb1)) + src0_start,
                                                              ne01, src0_ptr + src0_start * nb01,
                                                              src1_ptr + (src1_col_stride * iter), 1 /* nrows */, ncols);
